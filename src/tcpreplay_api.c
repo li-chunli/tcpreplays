@@ -354,6 +354,17 @@ tcpreplay_post_args(tcpreplay_t *ctx, int argc)
         break;
 
     case INDEX_OPT_INTF1:
+        /* TCP streaming mode: device name is "tcp:host:port" */
+        if (!strncmp(OPT_ARG(INTF1), "tcp:", 4)) {
+            options->intf1_name = safe_strdup(OPT_ARG(INTF1));
+            if ((ctx->intf1 = sendpacket_open(options->intf1_name, ebuf, TCPR_DIR_C2S, SP_TYPE_TCP, ctx)) == NULL) {
+                tcpreplay_seterr(ctx, "Can't open TCP connection %s: %s", options->intf1_name, ebuf);
+                ret = -1;
+                goto out;
+            }
+            ctx->intf1dlt = sendpacket_get_dlt(ctx->intf1);
+            break;
+        }
         if ((intname = get_interface(ctx->intlist, OPT_ARG(INTF1))) == NULL) {
             if (!strncmp(OPT_ARG(INTF1), "netmap:", 7) || !strncmp(OPT_ARG(INTF1), "vale", 4)) {
                 tcpreplay_seterr(

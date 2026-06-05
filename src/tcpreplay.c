@@ -30,6 +30,7 @@
 #include <fts.h>
 #endif
 #include <errno.h>
+#include <stdbool.h>
 
 #include "tcpreplay.h"
 #include "tcpreplay_api.h"
@@ -59,16 +60,68 @@ main(int argc, char *argv[])
 {
     int i, optct;
     int rcode;
+    int new_argc = 0;
+    char **new_argv = NULL;
 
     fflush(NULL);
+
+    /* Pre-process --host and --port: convert to -i tcp:host:port */
+    {
+        char *tcp_host = NULL;
+        char *tcp_port_str = NULL;
+        bool has_intf = false;
+        /* allocate space for original args + possible injected "-i tcp:h:p" */
+        new_argv = malloc((argc + 3) * sizeof(char *));
+        if (!new_argv)
+            err(-1, "Out of memory");
+
+        /* first pass: collect --host/--port values, remove them */
+        for (i = 0; i < argc; i++) {
+            if ((strcmp(argv[i], "--host") == 0) && i + 1 < argc) {
+                tcp_host = argv[++i];
+            } else if (strncmp(argv[i], "--host=", 7) == 0) {
+                tcp_host = argv[i] + 7;
+            } else if ((strcmp(argv[i], "--port") == 0) && i + 1 < argc) {
+                tcp_port_str = argv[++i];
+            } else if (strncmp(argv[i], "--port=", 7) == 0) {
+                tcp_port_str = argv[i] + 7;
+            } else {
+                /* check if an interface option already present */
+                if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--intf1") == 0 ||
+                    strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--write") == 0 ||
+                    strncmp(argv[i], "--intf1=", 8) == 0 || strncmp(argv[i], "--write=", 8) == 0) {
+                    has_intf = true;
+                }
+                new_argv[new_argc++] = argv[i];
+            }
+        }
+
+        if (tcp_host && tcp_port_str && !has_intf) {
+            /* build "tcp:host:port" interface name and inject right after argv[0] */
+            char *tcp_intf = malloc(strlen(tcp_host) + strlen(tcp_port_str) + 6);
+            if (!tcp_intf)
+                err(-1, "Out of memory");
+            sprintf(tcp_intf, "tcp:%s:%s", tcp_host, tcp_port_str);
+            memmove(&new_argv[3], &new_argv[1], (new_argc - 1) * sizeof(char *));
+            new_argv[1] = "-i";
+            new_argv[2] = tcp_intf;
+            new_argc += 2;
+        } else if (tcp_host || tcp_port_str) {
+            if (!tcp_host)
+                err(-1, "--port requires --host");
+            if (!tcp_port_str)
+                err(-1, "--host requires --port");
+        }
+        new_argv[new_argc] = NULL;
+    }
 
     ctx = tcpreplay_init();
-    optct = optionProcess(&tcpreplayOptions, argc, argv);
-    argc -= optct;
-    argv += optct;
+    optct = optionProcess(&tcpreplayOptions, new_argc, new_argv);
+    new_argc -= optct;
+    new_argv += optct;
 
     fflush(NULL);
-    rcode = tcpreplay_post_args(ctx, argc);
+    rcode = tcpreplay_post_args(ctx, new_argc);
     if (rcode <= -2) {
         warnx("%s", tcpreplay_getwarn(ctx));
     } else if (rcode == -1) {
@@ -105,28 +158,28 @@ main(int argc, char *argv[])
    /*
     * Check if remaining args are directories or files
     */
-    for (i = 0; i < argc; i++) {
+    for (i = 0; i < new_argc; i++) {
 #ifdef HAVE_FTS_H
         struct stat statbuf;
 
-        if (!strcmp(argv[i], "-")) {
-            tcpreplay_add_pcapfile(ctx, argv[i]);
+        if (!strcmp(new_argv[i], "-")) {
+            tcpreplay_add_pcapfile(ctx, new_argv[i]);
             continue;
         }
 
-        if (stat(argv[i], &statbuf) != 0) {
+        if (stat(new_argv[i], &statbuf) != 0) {
             errx(-1,
                  "Unable to retrieve information from file %s: %s",
-                 argv[i],
+                 new_argv[i],
                  strerror(errno));
         }
 
         /* If it is a directory, walk the file tree and treat only pcap files */
         if (S_ISDIR(statbuf.st_mode)) {
             FTSENT *entry = NULL;
-            FTS *fts = fts_open(&argv[i], FTS_NOCHDIR | FTS_LOGICAL, NULL);
+            FTS *fts = fts_open(&new_argv[i], FTS_NOCHDIR | FTS_LOGICAL, NULL);
             if (fts == NULL) {
-                errx(-1, "Unable to open %s", argv[1]);
+                errx(-1, "Unable to open %s", new_argv[0]);
             }
 
             while ((entry = fts_read(fts)) != NULL) {
@@ -143,10 +196,10 @@ main(int argc, char *argv[])
 
             fts_close(fts);
         } else {
-            tcpreplay_add_pcapfile(ctx, argv[i]);
+            tcpreplay_add_pcapfile(ctx, new_argv[i]);
         }
 #else
-        tcpreplay_add_pcapfile(ctx, argv[i]);
+        tcpreplay_add_pcapfile(ctx, new_argv[i]);
 #endif
     }
 

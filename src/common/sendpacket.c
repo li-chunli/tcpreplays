@@ -49,7 +49,9 @@
 #include "defines.h"
 #include "config.h"
 #include "common.h"
+#include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/in.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -58,6 +60,8 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #ifdef FORCE_INJECT_TX_RING
 /* TX_RING uses PF_PACKET API so don't undef it here */
 #undef HAVE_LIBDNET
@@ -494,6 +498,26 @@ TRY_SEND_AGAIN:
         sp->sent += sp->pckt_count;
 #endif
         break;
+    case SP_TYPE_TCP: {
+        /* TCP framing: [MAGIC 4B]["PCAP"] + [LENGTH 4B big-endian] + [PAYLOAD] */
+        static const uint8_t magic[4] = {'P', 'C', 'A', 'P'};
+        uint32_t len_be = htonl((uint32_t)len);
+        struct iovec iov[3];
+        iov[0].iov_base = (void *)magic;
+        iov[0].iov_len  = 4;
+        iov[1].iov_base = &len_be;
+        iov[1].iov_len  = 4;
+        iov[2].iov_base = (void *)data;
+        iov[2].iov_len  = len;
+        ssize_t nwritten = writev(sp->handle.fd, iov, 3);
+        if (nwritten < 0) {
+            sendpacket_seterr(sp, "TCP writev error: %s", strerror(errno));
+            retcode = -1;
+        } else {
+            retcode = (int)len; /* report only payload bytes */
+        }
+        break;
+    }
     default:
         errx(-1, "Unsupported sp->handle_type = %d", sp->handle_type);
     } /* end case */
@@ -520,6 +544,52 @@ TRY_SEND_AGAIN:
 }
 
 /**
+ * Open a TCP connection and return a sendpacket_t for TCP streaming mode.
+ * device must be in the format "tcp:host:port".
+ */
+static sendpacket_t *
+sendpacket_open_tcp(const char *device, char *errbuf)
+{
+    sendpacket_t *sp;
+    char host[256];
+    int port;
+    struct sockaddr_in sa;
+    int fd;
+
+    if (sscanf(device + 4, "%255[^:]:%d", host, &port) != 2) {
+        snprintf(errbuf, SENDPACKET_ERRBUF_SIZE, "Invalid TCP target '%s', expected tcp:host:port", device);
+        return NULL;
+    }
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        snprintf(errbuf, SENDPACKET_ERRBUF_SIZE, "socket(): %s", strerror(errno));
+        return NULL;
+    }
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
+        close(fd);
+        snprintf(errbuf, SENDPACKET_ERRBUF_SIZE, "Invalid host address: %s", host);
+        return NULL;
+    }
+
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        snprintf(errbuf, SENDPACKET_ERRBUF_SIZE, "connect() to %s:%d: %s", host, port, strerror(errno));
+        return NULL;
+    }
+
+    sp = safe_malloc(sizeof(sendpacket_t));
+    sp->handle.fd   = fd;
+    sp->handle_type = SP_TYPE_TCP;
+    snprintf(sp->device, sizeof(sp->device), "%s", device);
+    return sp;
+}
+
+/**
  * Open the given network device name and returns a sendpacket_t struct
  * pass the error buffer (in case there's a problem) and the direction
  * that this interface represents
@@ -539,7 +609,9 @@ sendpacket_open(const char *device,
 
     errbuf[0] = '\0';
 
-    if (sendpacket_type == SP_TYPE_LIBPCAP_DUMP) {
+    if (strncmp(device, "tcp:", 4) == 0) {
+        sp = sendpacket_open_tcp(device, errbuf);
+    } else if (sendpacket_type == SP_TYPE_LIBPCAP_DUMP) {
         sp = sendpacket_open_pcap_dump(device, errbuf);
     } else {
         /* khial is universal */
@@ -711,6 +783,9 @@ sendpacket_close(sendpacket_t *sp)
         safe_free(sp->umem_info->buffer);
         safe_free(sp->umem_info);
 #endif
+        break;
+    case SP_TYPE_TCP:
+        close(sp->handle.fd);
         break;
     case SP_TYPE_NONE:
         err(-1, "no injector selected!");
@@ -1308,6 +1383,7 @@ sendpacket_get_dlt(sendpacket_t *sp)
     case SP_TYPE_TUNTAP:
     case SP_TYPE_LIBXDP:
     case SP_TYPE_LIBPCAP_DUMP:
+    case SP_TYPE_TCP:
         /* always EN10MB */
         return dlt;
     default:;
